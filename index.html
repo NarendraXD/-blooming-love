@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Blooming Love</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; background: #000;
+    overflow: hidden; height: 100%; width: 100%;
+  }
+  #container {
+    position: relative;
+    width: 100vw; height: 100vh;
+  }
+  video, canvas {
+    position: absolute;
+    top: 0; left: 0;
+    width: 100%; height: 100%;
+    object-fit: cover;
+  }
+  #debug {
+    position: absolute;
+    top: 10px; left: 10px;
+    color: #fff;
+    font-family: monospace;
+    font-size: 14px;
+    text-shadow: 0 0 4px #000;
+    z-index: 10;
+  }
+  #loading {
+    position: absolute;
+    top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    color: #fff;
+    font-family: sans-serif;
+    font-size: 20px;
+    z-index: 20;
+  }
+  #startOverlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(0,0,0,0.85);
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: sans-serif;
+    font-size: 24px;
+    z-index: 30;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<div id="container">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  <div id="debug"></div>
+  <div id="loading">Loading camera & hand tracking...</div>
+  <div id="startOverlay">Tap to begin 🌸</div>
+</div>
+
+<script type="module">
+import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+const debugEl = document.getElementById("debug");
+const loadingEl = document.getElementById("loading");
+const startOverlay = document.getElementById("startOverlay");
+
+let handLandmarker = null;
+let lastVideoTime = -1;
+let results = null;
+
+// ---------------- CONFIG ----------------
+const PINCH_CLOSE = 0.04;
+const PINCH_FAR = 0.22;
+const BLOOM_OPEN_THRESHOLD = 0.16;
+const BLOOM_HOLD_REQUIRED = 5; // consecutive frames needed to confirm bloom gesture
+const BLOOM_SPEED = 0.02;
+const NUM_FLOWERS = 5;
+
+const ROMANTIC_COLORS = [
+  "rgb(255,145,175)",
+  "rgb(230,100,140)",
+  "rgb(220,150,200)",
+  "rgb(255,190,150)",
+  "rgb(255,210,150)",
+];
+
+// ---------------- STATE ----------------
+const STATE_IDLE = "idle", STATE_RISING = "rising", STATE_READY = "ready",
+      STATE_BLOOMING = "blooming", STATE_BLOOMED = "bloomed";
+
+let state = STATE_IDLE;
+let riseProgress = 0;
+let bloomProgress = 0;
+let soundPlayed = false;
+let t = 0;
+
+let smoothedBloomOpen = 0;
+let bloomHoldFrames = 0;
+
+const bloomSound = new Audio("bloom.mp3"); // must sit in same folder as this html file
+bloomSound.volume = 0.9;
+
+startOverlay.addEventListener("click", () => {
+  bloomSound.play().then(() => {
+    bloomSound.pause();
+    bloomSound.currentTime = 0;
+  }).catch((e) => console.warn("Audio unlock failed:", e));
+  startOverlay.style.display = "none";
+});
+
+// ---------------- FLOWER CLASS ----------------
+class Flower {
+  constructor(x, baseY, delay, color) {
+    this.x = x;
+    this.baseY = baseY;
+    this.delay = delay;
+    this.color = color;
+    this.stemHeight = 130 + Math.random() * 60;
+    this.swayOffset = Math.random() * Math.PI * 2;
+    this.petalLayers = 3;
+    this.petalsPerLayer = 6;
+  }
+
+  draw(ctx, riseP, bloomP, t) {
+    const localRise = Math.max(0, Math.min(1, (riseP - this.delay) * 1.5));
+    if (localRise <= 0) return null;
+
+    const sway = Math.sin(t * 0.001 + this.swayOffset) * 6 * localRise;
+    const stemTopY = this.baseY - this.stemHeight * localRise;
+    const stemTopX = this.x + sway;
+
+    ctx.strokeStyle = "rgb(90,160,90)";
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(this.x, this.baseY);
+    ctx.lineTo(stemTopX, stemTopY);
+    ctx.stroke();
+
+    if (localRise > 0.4) {
+      const leafY = this.baseY - this.stemHeight * 0.45;
+      const leafX = this.x + sway * 0.6;
+      ctx.fillStyle = "rgb(110,180,110)";
+      ctx.beginPath();
+      ctx.ellipse(leafX - 12, leafY, 12, 6, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(leafX + 12, leafY + 8, 12, 6, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (localRise < 0.95) return null;
+
+    const localBloom = Math.max(0, Math.min(1, bloomP));
+    const center = { x: stemTopX, y: stemTopY };
+
+    if (localBloom > 0.1) {
+      const glowRadius = 35 * localBloom;
+      ctx.globalAlpha = 0.25;
+      ctx.fillStyle = this.color;
+      ctx.beginPath();
+      ctx.arc(center.x, center.y, glowRadius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1.0;
+    }
+
+    for (let layer = 0; layer < this.petalLayers; layer++) {
+      const layerBloom = Math.max(0, Math.min(1, (localBloom - layer * 0.15) * 2));
+      if (layerBloom <= 0) continue;
+      const radius = (10 + layer * 9) * layerBloom;
+      const petalSize = (10 + layer * 3) * layerBloom;
+      if (petalSize < 1) continue;
+      for (let i = 0; i < this.petalsPerLayer; i++) {
+        const angle = (2 * Math.PI / this.petalsPerLayer) * i + layer * 0.4;
+        const px = center.x + Math.cos(angle) * radius;
+        const py = center.y + Math.sin(angle) * radius;
+        ctx.fillStyle = this.color;
+        ctx.beginPath();
+        ctx.arc(px, py, petalSize, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    if (localBloom > 0.3) {
+      ctx.fillStyle = "rgb(255,225,150)";
+      ctx.beginPath();
+      ctx.arc(center.x, center.y, 7 * localBloom, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    return { center, localBloom };
+  }
+}
+
+// ---------------- PARTICLES ----------------
+class Particle {
+  constructor(x, y, color) {
+    this.x = x; this.y = y;
+    this.vx = (Math.random() - 0.5) * 2.4;
+    this.vy = -Math.random() * 2 - 0.5;
+    this.life = 1.0;
+    this.color = color;
+    this.size = 2 + Math.random() * 2;
+  }
+  update() {
+    this.x += this.vx;
+    this.y += this.vy;
+    this.vy += 0.02;
+    this.life -= 0.015;
+  }
+  draw(ctx) {
+    if (this.life <= 0) return;
+    ctx.globalAlpha = this.life;
+    ctx.fillStyle = this.color;
+    ctx.beginPath();
+    ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1.0;
+  }
+}
+
+let particles = [];
+let heartsFloating = [];
+let flowers = [];
+
+function drawHeart(ctx, x, y, size, color, alpha) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.bezierCurveTo(x - size, y - size, x - size * 2, y + size / 3, x, y + size * 1.4);
+  ctx.bezierCurveTo(x + size * 2, y + size / 3, x + size, y - size, x, y);
+  ctx.fill();
+  ctx.restore();
+}
+
+function setupFlowers(width, height) {
+  flowers = [];
+  const spacing = width / (NUM_FLOWERS + 1);
+  const groundY = height - 60;
+  for (let i = 0; i < NUM_FLOWERS; i++) {
+    flowers.push(new Flower(
+      spacing * (i + 1),
+      groundY,
+      i * 0.08,
+      ROMANTIC_COLORS[Math.floor(Math.random() * ROMANTIC_COLORS.length)]
+    ));
+  }
+}
+
+// ---------------- GESTURE HELPERS ----------------
+function dist(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function pinchDistance(landmarks) {
+  return dist(landmarks[4], landmarks[8]);
+}
+
+function bloomOpenness(landmarks) {
+  const wrist = landmarks[0];
+  const tips = [landmarks[12], landmarks[16], landmarks[20]];
+  const dists = tips.map(t => dist(t, wrist));
+  return dists.reduce((a, b) => a + b, 0) / dists.length;
+}
+
+// ---------------- SETUP ----------------
+async function init() {
+  const vision = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+  );
+  handLandmarker = await HandLandmarker.createFromOptions(vision, {
+    baseOptions: {
+      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+      delegate: "GPU"
+    },
+    runningMode: "VIDEO",
+    numHands: 1
+  });
+
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: 1280, height: 720 }
+  });
+  video.srcObject = stream;
+
+  video.addEventListener("loadeddata", () => {
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    setupFlowers(canvas.width, canvas.height);
+    loadingEl.style.display = "none";
+    requestAnimationFrame(loop);
+  });
+}
+
+// ---------------- MAIN LOOP ----------------
+function loop() {
+  t += 16;
+
+  if (video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    results = handLandmarker.detectForVideo(video, performance.now());
+  }
+
+  ctx.save();
+  ctx.scale(-1, 1);
+  ctx.translate(-canvas.width, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.restore();
+
+  let pinchDist = PINCH_CLOSE;
+  let rawBloomOpenVal = 0;
+  let handPresent = false;
+
+  if (results && results.landmarks && results.landmarks.length > 0) {
+    const lm = results.landmarks[0];
+    handPresent = true;
+    pinchDist = pinchDistance(lm);
+    rawBloomOpenVal = bloomOpenness(lm);
+  }
+
+  let targetRise = 0;
+  if (handPresent) {
+    targetRise = (pinchDist - PINCH_CLOSE) / (PINCH_FAR - PINCH_CLOSE);
+    targetRise = Math.max(0, Math.min(1, targetRise));
+  }
+
+  // smooth the bloom-openness signal to kill jitter
+  smoothedBloomOpen += (rawBloomOpenVal - smoothedBloomOpen) * 0.4;
+
+  // ---- state machine ----
+  if (state === STATE_IDLE) {
+    riseProgress = targetRise;
+    if (riseProgress >= 0.98) state = STATE_READY;
+    else if (riseProgress > 0) state = STATE_RISING;
+
+  } else if (state === STATE_RISING) {
+    riseProgress += (targetRise - riseProgress) * 0.3;
+    if (riseProgress >= 0.95) state = STATE_READY;
+    else if (riseProgress <= 0.02) state = STATE_IDLE;
+
+  } else if (state === STATE_READY) {
+    riseProgress += (targetRise - riseProgress) * 0.3;
+    if (riseProgress < 0.75) {
+      state = STATE_RISING;
+      bloomHoldFrames = 0;
+    } else if (smoothedBloomOpen > BLOOM_OPEN_THRESHOLD) {
+      bloomHoldFrames++;
+      if (bloomHoldFrames >= BLOOM_HOLD_REQUIRED) {
+        state = STATE_BLOOMING;
+      }
+    } else {
+      bloomHoldFrames = 0;
+    }
+
+  } else if (state === STATE_BLOOMING) {
+    bloomProgress = Math.min(1, bloomProgress + BLOOM_SPEED);
+    if (!soundPlayed) {
+      bloomSound.currentTime = 0;
+      bloomSound.play().catch((e) => console.warn("Bloom sound failed:", e));
+      soundPlayed = true;
+    }
+    if (bloomProgress >= 1) state = STATE_BLOOMED;
+
+  } else if (state === STATE_BLOOMED) {
+    if (Math.random() < 0.05) {
+      heartsFloating.push([100 + Math.random() * (canvas.width - 200), canvas.height - 60, 0.5 + Math.random()]);
+    }
+    if (!handPresent || targetRise < 0.3) {
+      state = STATE_IDLE;
+      riseProgress = 0;
+      bloomProgress = 0;
+      soundPlayed = false;
+      bloomHoldFrames = 0;
+      heartsFloating = [];
+    }
+  }
+
+  // ---- draw flowers ----
+  for (const f of flowers) {
+    const result = f.draw(ctx, riseProgress, bloomProgress, t);
+    if (result && state === STATE_BLOOMING && Math.random() < 0.3) {
+      particles.push(new Particle(
+        result.center.x, result.center.y,
+        ROMANTIC_COLORS[Math.floor(Math.random() * ROMANTIC_COLORS.length)]
+      ));
+    }
+  }
+
+  particles = particles.filter(p => p.life > 0);
+  for (const p of particles) { p.update(); p.draw(ctx); }
+
+  heartsFloating = heartsFloating.filter(h => h[1] > -20);
+  for (const h of heartsFloating) {
+    h[1] -= h[2];
+    const alpha = Math.max(0, Math.min(1, h[1] / canvas.height));
+    drawHeart(ctx, h[0], h[1], 14, "rgb(255,120,150)", alpha);
+  }
+
+  debugEl.textContent = `${state} | pinch: ${pinchDist.toFixed(3)} | rise: ${riseProgress.toFixed(2)} | bloomOpen: ${smoothedBloomOpen.toFixed(3)} | hold: ${bloomHoldFrames}`;
+
+  requestAnimationFrame(loop);
+}
+
+init().catch(err => {
+  loadingEl.textContent = "Camera/model failed to load: " + err.message;
+  console.error(err);
+});
+</script>
+</body>
+</html>
